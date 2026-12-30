@@ -11,14 +11,6 @@ import { describeApiError } from "../utils/describeApiError";
 import type { GameStateResponse } from "../types/gameTypes";
 import "./gameScreen.css";
 
-/** Live-region copy for the hub connection status (UX finding V-7). */
-const CONNECTION_MESSAGES = {
-  Connecting: "Connecting…",
-  Connected: null,
-  Reconnecting: "Connection lost — reconnecting…",
-  Disconnected: "Disconnected — moves may not be up to date. Refresh to catch up.",
-} as const;
-
 export function GameScreen() {
   const { gameId } = useParams<{ gameId: string }>();
   const { getSession, saveSession } = useGameSession();
@@ -57,15 +49,7 @@ export function GameScreen() {
         const state = await gamesApi.getGameState(currentGameId);
         if (cancelled) return;
 
-        // AI games are Active at creation and their second seat can never be
-        // joined, so an un-seated visitor is never a spectator-in-waiting —
-        // they land in the not-a-participant message below. The opponentType
-        // check mirrors the same guard in JoinLinkPanel: even if an AI game's
-        // status field ever reads WaitingForPlayer2 (legacy data, a future
-        // "AI warm-up" state), joining is still impossible — the engine owns
-        // Black — so we never attempt it and never surface the resulting
-        // join rejection as a raw load error.
-        if (state.status !== "WaitingForPlayer2" || state.opponentType === "Computer") {
+        if (state.status !== "WaitingForPlayer2") {
           setNotParticipant(true);
           setGameState(state);
           return;
@@ -82,9 +66,7 @@ export function GameScreen() {
         setSession(newSession);
         setGameState(joinResult.gameState);
       } catch (err) {
-        // Load-context copy (V-3): a failed fetch must not tell the user
-        // that a "move" failed — this screen has not submitted anything yet.
-        if (!cancelled) setLoadError(describeApiError(err, "load"));
+        if (!cancelled) setLoadError(describeApiError(err));
       } finally {
         if (!cancelled) setIsInitializing(false);
       }
@@ -118,18 +100,12 @@ export function GameScreen() {
     setGameState(state);
   }, []);
 
-  // Connection status is surfaced in a polite live region (V-7): without it
-  // a dropped hub connection is invisible and a user could stare at a stale
-  // board believing the computer is still thinking. "Connected" renders
-  // nothing — a healthy connection needs no announcement.
-  const connectionMessage = CONNECTION_MESSAGES[hub.connectionStatus];
-
   if (!gameId) {
     return <p role="alert">Missing game id.</p>;
   }
 
   if (isInitializing) {
-    return <p role="status">Loading game…</p>;
+    return <p>Loading game…</p>;
   }
 
   if (loadError) {
@@ -149,17 +125,10 @@ export function GameScreen() {
     return <p role="alert">Unable to load game state.</p>;
   }
 
-  const isComputerGame = gameState.opponentType === "Computer";
-
   return (
     <div className="game-screen">
-      {connectionMessage && (
-        <p className="game-screen__connection" role="status">
-          {connectionMessage}
-        </p>
-      )}
       <StatusPanel gameState={gameState} />
-      {!isComputerGame && <JoinLinkPanel gameState={gameState} />}
+      <JoinLinkPanel gameState={gameState} />
       <div className="game-screen__layout">
         <ChessBoard
           gameId={gameId}

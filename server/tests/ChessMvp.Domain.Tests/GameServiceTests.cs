@@ -37,7 +37,7 @@ public class GameServiceTests
     [Fact]
     public async Task CreateGameAsync_ReturnsWaitingGameWithWhiteToken()
     {
-        var game = await _sut.CreateGameAsync();
+        var game = await _sut.CreateGameAsync(OpponentMode.Human);
 
         Assert.Equal(GameStatus.WaitingForPlayer2, game.Status);
         Assert.NotNull(game.WhiteSlotToken);

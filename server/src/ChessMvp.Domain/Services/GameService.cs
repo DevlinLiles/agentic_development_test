@@ -17,7 +17,7 @@ public sealed class GameService : IGameService
         _notifier = notifier;
     }
 
-    public async Task<Game> CreateGameAsync()
+    public async Task<Game> CreateGameAsync(OpponentMode opponentMode = OpponentMode.Human)
     {
         var now = DateTime.UtcNow;
         var game = new Game
@@ -33,6 +33,17 @@ public sealed class GameService : IGameService
             UpdatedUtc = now,
         };
 
+        // Computer mode seats the server-side AI opponent on Black. Its slot token is minted here
+        // — nobody can ever join that seat through the shareable link — and the game goes straight
+        // to Active, skipping the WaitingForPlayer2 phase entirely. The Human path above is left
+        // untouched: it still leaves Black empty and WaitingForPlayer2 for a second player.
+        if (opponentMode == OpponentMode.Computer)
+        {
+            game.OpponentMode = OpponentMode.Computer;
+            game.BlackSlotToken = Guid.NewGuid();
+            game.Status = GameStatus.Active;
+        }
+
         await _repository.AddAsync(game);
         await _repository.SaveChangesAsync();
 
@@ -42,6 +53,17 @@ public sealed class GameService : IGameService
     public async Task<Game> JoinGameAsync(Guid gameId)
     {
         var game = await _repository.GetByIdAsync(gameId) ?? throw new GameNotFoundException(gameId);
+
+        // A computer-mode game's Black seat is owned by the AI opponent, so joining is never
+        // possible. This guard is keyed on the OpponentMode discriminator ALONE and deliberately
+        // runs before — and independently of — the BlackSlotToken/Status inspection below: no
+        // other state check gates the 409, so the discriminator alone decides. Legacy rows that
+        // predate the column read back as null, which normalizes to Human (the pre-existing
+        // two-player behavior) and keeps joining normally.
+        if (game.OpponentMode == OpponentMode.Computer)
+        {
+            throw new GameNotActiveException("This game is against the computer opponent and cannot be joined by another player.");
+        }
 
         if (game.BlackSlotToken is not null || game.Status != GameStatus.WaitingForPlayer2)
         {

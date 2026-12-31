@@ -1,5 +1,6 @@
 using System.Text.Json.Serialization;
 using ChessMvp.Api.Hubs;
+using ChessMvp.Api.Infrastructure;
 using ChessMvp.Domain.Abstractions;
 using ChessMvp.Domain.Services;
 using ChessMvp.Infrastructure;
@@ -20,9 +21,33 @@ builder.Services.AddControllers()
 // Learn more about configuring OpenAPI at https://aka.ms/aspnet/openapi
 builder.Services.AddOpenApi();
 
+// --- Composition root -------------------------------------------------------
+// AddChessInfrastructure registers everything the persistence and rules layers contribute:
+//   ChessDbContext (scoped, per-request DbContext lifetime via AddDbContext),
+//   IGameRepository -> GameRepository (scoped: it holds a scoped ChessDbContext, so it must
+//                      never outlive the request it serves),
+//   IChessRulesEngine -> GerasimleoChessRulesEngineAdapter (singleton: stateless adapter),
+//   IChessAi -> HeuristicChessAi (scoped, per ADR-0084, so it shares the request scope with
+//               the services below).
+// The repository registration therefore lives here only by delegation; that is intentional —
+// the infrastructure project owns its own wiring so the tests can pin it independently.
 builder.Services.AddChessInfrastructure(builder.Configuration);
+
+// The single use-case facade GamesController (and GameHub) depend on. Scoped to match the
+// repository it consumes from the same request scope. The notifier and AI are optional
+// constructor arguments, so both are supplied here to enable live updates and the computer
+// opponent; they resolve from the same scope as the repository per the DI contract tests.
 builder.Services.AddScoped<IGameService, GameService>();
 builder.Services.AddSingleton<IGameNotifier, SignalRGameNotifier>();
+
+// Translates domain exceptions that escape a controller into their HTTP equivalents — most
+// importantly the conflict family (GameNotActive, GameStateConflict) to 409. Registered
+// singleton: the handler is stateless. AddProblemDetails is required to back
+// UseExceptionHandler, and also covers anything the handler declines (returns false).
+builder.Services.AddSingleton<DomainExceptionHandler>();
+builder.Services.AddExceptionHandler<DomainExceptionHandler>();
+builder.Services.AddProblemDetails();
+// ---------------------------------------------------------------------------
 
 // Without this, SignalR's JSON hub protocol serializes enums as their underlying int, while the
 // REST controllers (configured above) serialize them as strings — the two transports would
@@ -55,6 +80,10 @@ if (app.Environment.IsDevelopment())
 {
     app.MapOpenApi();
 }
+
+// Must run first in the pipeline so an exception thrown anywhere downstream (controller action,
+// filter, SignalR hub) is caught and mapped rather than surfacing as a bare 500.
+app.UseExceptionHandler();
 
 // Pending EF Core migrations (currently AddOpponentModeToGame) are applied automatically at
 // startup, so bringing the stack up never needs a manual `dotnet ef database update` step.

@@ -42,18 +42,16 @@ public sealed class GameStateResponseTests
     }
 
     [Fact]
-    public void FromGame_NullOpponentMode_NeverLeaksNullToConsumers()
+    public void FromGame_NullOpponentMode_YourColorOmitted_StillNormalizesToHuman()
     {
-        // The response property is a non-nullable OpponentMode, so the compiler already forbids
-        // null; this test pins that contract from the consumer's side by reading the property
-        // off a legacy-row mapping and asserting a definite (non-default-in-spirit) value.
+        // The read-site normalization must not depend on which caller is reading: the SignalR
+        // notifier maps games with yourColor: null (spectator/other-player payloads), and those
+        // consumers must see the same normalized mode, never null.
         var game = NewGame();
         game.OpponentMode = null;
 
         var response = GameStateResponse.FromGame(game, yourColor: null);
 
-        // Round-tripping through the nullable discriminator must yield a defined mode.
-        Assert.NotNull(response.OpponentMode);
         Assert.Equal(OpponentMode.Human, response.OpponentMode);
     }
 

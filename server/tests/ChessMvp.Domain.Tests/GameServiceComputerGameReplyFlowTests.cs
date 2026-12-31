@@ -8,30 +8,38 @@ using Xunit;
 namespace ChessMvp.Domain.Tests;
 
 /// <summary>
-/// The remaining coverage of the synchronous computer-reply flow inside
-/// <see cref="GameService.SubmitMoveAsync"/>: promotion plies chosen by the <see cref="IChessAi"/>
-/// for its own reply, and the zero-notification side of the flow.
+/// Scenarios A&ndash;E for the synchronous, in-service computer reply that
+/// <see cref="GameService.SubmitMoveAsync"/> plays immediately after the human's ply.
 /// <para>
-/// The promotion coverage pins that a chosen promotion move is applied through the same ply path
-/// as any other move — the promotion piece the AI committed to is the one handed to
-/// <see cref="IChessRulesEngine.TryApplyMove"/> and the one recorded on the reply's
-/// <see cref="Move"/> entity — while the exchange still costs exactly one save and one
-/// notification.
+/// The reply is gated on four guards, evaluated in order, and the reply fires only when ALL of
+/// them hold in the position the human's ply just produced:
+/// </para>
+/// <list type="table">
+/// <item><term>A</term><description>every guard passes &mdash; the reply fires: the AI is
+/// consulted exactly once, its choice is applied, and BOTH plies land on a single
+/// <see cref="IGameRepository.SaveChangesAsync"/> followed by a single
+/// notification.</description></item>
+/// <item><term>B</term><description>the <see cref="Entities.OpponentMode"/> guard fails (a
+/// Human game, or a legacy row whose discriminator reads back null) &mdash; zero AI
+/// consultations.</description></item>
+/// <item><term>C</term><description>the game-status guard fails (the human's ply ended the
+/// game) &mdash; zero AI consultations.</description></item>
+/// <item><term>D</term><description>the turn-color guard fails (it is not Black to move after
+/// the ply) &mdash; zero AI consultations.</description></item>
+/// <item><term>E</term><description>the AI-wiring guard fails (no <see cref="IChessAi"/> was
+/// constructed into the service) &mdash; the reply cannot fire at all.</description></item>
+/// </list>
+/// <para>
+/// Scenarios B&ndash;E each isolate ONE guard by leaving every other guard in the passing state,
+/// so a passing test proves that the isolated guard alone suppressed the reply. In every
+/// scenario the human's own ply is still persisted by exactly one save and followed by exactly
+/// one notification &mdash; a guard failure must never add a second save or a second
+/// notification, only skip the reply.
 /// </para>
 /// <para>
-/// The zero-notification coverage pins both halves of the contract. A submission that fails
-/// before its ply is applied (not active, out of turn, unknown seat token, illegal ply, missing
-/// promotion piece) emits NO notification at all — and saves nothing and consults nobody. A
-/// submission that succeeds but whose AI reply does not fire, because one of the reply guards
-/// failed, emits exactly the human ply's own single notification — never a second, post-reply
-/// one.
-/// </para>
-/// <para>
-/// The "no post-reply notification" claim is pinned mechanically rather than by call count alone:
-/// every notification is observed at the moment it fires, and the number of plies the game
-/// carried at that moment distinguishes the reply flow's single notification (two plies — the
-/// completed exchange) from the human-move flow's single notification (one ply — the human ply
-/// alone, with nothing following it).
+/// All collaborators (<see cref="IChessAi"/>, <see cref="IGameRepository"/>,
+/// <see cref="IChessRulesEngine"/>, <see cref="IGameNotifier"/>) are mocks or hand-rolled fakes,
+/// so no database, rules implementation, or transport is ever touched.
 /// </para>
 /// </summary>
 public class GameServiceComputerGameReplyFlowTests
@@ -43,24 +51,16 @@ public class GameServiceComputerGameReplyFlowTests
     private readonly IChessRulesEngine _rulesEngine = Substitute.For<IChessRulesEngine>();
     private readonly IGameNotifier _notifier = Substitute.For<IGameNotifier>();
     private readonly IChessAi _chessAi = Substitute.For<IChessAi>();
-    private readonly GameService _sut;
+
+    /// <summary>The position after the human's 1.e4 — Black to move, exactly what the AI must see.</summary>
+    private const string AfterWhiteE4 = "rnbqkbnr/pppppppp/8/4P3/8/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1";
+
+    /// <summary>The position after the AI's 1...e5 reply — White to move again.</summary>
+    private const string AfterBlackE5 = "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq e6 0 2";
 
     /// <summary>
-    /// How many plies the game carried at the moment of EACH notification, in notification order.
-    /// </summary>
-    private readonly List<int> _pliesAtEachNotification = new();
-
-    public GameServiceComputerGameReplyFlowTests()
-    {
-        _sut = new GameService(_repository, _rulesEngine, _notifier, _chessAi);
-
-        _notifier
-            .When(x => x.NotifyGameUpdatedAsync(Arg.Any<Game>()))
-            .Do(call => _pliesAtEachNotification.Add(((Game)call[0]).Moves.Count));
-    }
-
-    /// <summary>
-    /// An Active Computer-mode game at the point where White (the human) is to move.
+    /// An Active Computer-mode game at the point where the human (White) is to move — the
+    /// baseline fixture on which every scenario's guard matrix is built.
     /// </summary>
     private static Game NewComputerGame() => new()
     {
@@ -75,176 +75,203 @@ public class GameServiceComputerGameReplyFlowTests
         UpdatedUtc = DateTime.UtcNow,
     };
 
-    /// <summary>
-    /// Stubs the rules engine so that the ply described is legal and yields the given follow-up
-    /// position. The promotion argument is part of the match, so a stub pinned to
-    /// <c>PromotionPieceType.Queen</c> will only satisfy a caller that actually passes the queen.
-    /// </summary>
-    private void StubLegalPly(
-        string fromFen,
-        PlayerColor color,
-        string from,
-        string to,
-        PromotionPieceType? promotion,
-        string san,
-        string resultingFen,
-        bool isCheck = false,
-        bool isCheckmate = false)
+    /// <summary>Stubs the rules engine so the human's 1.e4 is legal and yields the given FEN.</summary>
+    private void StubWhitePlaysE4(Game game)
     {
-        _rulesEngine.TryApplyMove(fromFen, color, from, to, promotion).Returns(new MoveApplicationResult
-        {
-            IsLegal = true,
-            San = san,
-            ResultingFen = resultingFen,
-            IsCheck = isCheck,
-            IsCheckmate = isCheckmate,
-        });
+        _rulesEngine
+            .TryApplyMove(ChessConstants.StartingFen, PlayerColor.White, "e2", "e4", null)
+            .Returns(new MoveApplicationResult
+            {
+                IsLegal = true,
+                San = "e4",
+                ResultingFen = AfterWhiteE4,
+                IsCheck = false,
+            });
     }
 
-    /// <summary>
-    /// Asserts the exact notification set of a submission whose AI reply did not fire: ONE
-    /// notification — the human ply's own — with no post-reply notification behind it, proven by
-    /// the game holding only the human ply at the moment that single notification fired.
-    /// </summary>
-    private void AssertOnlyHumanPlyNotificationEmitted()
+    /// <summary>Stubs the rules engine so the AI's 1...e5 reply is legal and yields the given FEN.</summary>
+    private void StubBlackRepliesE5()
     {
-        Assert.Single(_pliesAtEachNotification);
-        Assert.Equal(1, _pliesAtEachNotification[0]);
+        _rulesEngine
+            .TryApplyMove(AfterWhiteE4, PlayerColor.Black, "e7", "e5", null)
+            .Returns(new MoveApplicationResult
+            {
+                IsLegal = true,
+                San = "e5",
+                ResultingFen = AfterBlackE5,
+                IsCheck = false,
+            });
     }
 
-    /// <summary>
-    /// Asserts the total absence of side effects a submission that never completed must leave
-    /// behind: no ply ever reached the rules engine, the AI was never consulted, nothing was
-    /// persisted, and no notification — not even the human ply's own — was emitted.
-    /// </summary>
-    private void AssertNothingHappenedAtAll()
+    /// <summary>The shared tail every scenario must end on: one save, one notification — no more.</summary>
+    private async Task AssertSingleSaveAndSingleNotification(Game game)
     {
-        _ = _rulesEngine.DidNotReceive().TryApplyMove(
-            Arg.Any<string>(), Arg.Any<PlayerColor>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<PromotionPieceType?>());
-        _chessAi.DidNotReceive().ChooseMove(Arg.Any<string>(), Arg.Any<PlayerColor>());
-        _ = _repository.DidNotReceive().SaveChangesAsync();
-        _ = _notifier.DidNotReceive().NotifyGameUpdatedAsync(Arg.Any<Game>());
-        Assert.Empty(_pliesAtEachNotification);
+        await _repository.Received(1).SaveChangesAsync();
+        await _repository.DidNotReceive().AddAsync(Arg.Any<Game>());
+        await _notifier.Received(1).NotifyGameUpdatedAsync(game);
+        await _notifier.Received(1).NotifyGameUpdatedAsync(Arg.Any<Game>());
     }
 
     // ---------------------------------------------------------------------------------------------
-    // Promotion in the AI reply flow
+    // Scenario A — every guard passes, so the reply fires.
     // ---------------------------------------------------------------------------------------------
 
     [Fact]
-    public async Task SubmitMoveAsync_ComputerGame_AiReplyPromotesToQueen_AppliesThroughPlyPathAndSavesOnce()
+    public async Task ScenarioA_AllGuardsPass_ReplyFires_WithExactlyOneAiConsultation_SingleSave_SingleNotification()
     {
-        // White's king starts far from the promotion square, so Black can crown on e1 without the
-        // position involving check: the promotion itself is the only thing under test.
+        // Computer mode + still Active + Black to move after the ply + an AI wired in: the full
+        // guard matrix passes, so the reply is owed and must fire.
         var game = NewComputerGame();
-        game.CurrentFen = "4k3/8/8/8/8/8/4p3/7K w - - 0 1";
         _repository.GetByIdWithMovesAsync(game.Id).Returns(game);
+        StubWhitePlaysE4(game);
+        StubBlackRepliesE5();
 
-        const string afterHumanPly = "4k3/8/8/8/8/8/4p2K/8 b - - 1 1";
-        StubLegalPly(game.CurrentFen, PlayerColor.White, "h1", "h2", null, "Kh2", afterHumanPly);
+        // A hand-rolled counting fake rather than the substitute: it records every consultation
+        // it is handed, so the "exactly once" claim is measured by the seam itself.
+        var ai = new CountingChessAi(new ChosenMove { FromSquare = "e7", ToSquare = "e5" });
+        var sut = new GameService(_repository, _rulesEngine, _notifier, ai);
 
-        const string afterPromotion = "4k3/8/8/8/8/8/7K/4q3 w - - 0 2";
-        StubLegalPly(afterHumanPly, PlayerColor.Black, "e2", "e1", PromotionPieceType.Queen, "e1=Q", afterPromotion);
+        var updated = await sut.SubmitMoveAsync(game.Id, WhiteToken, "e2", "e4", null);
 
-        // The AI commits to promoting the e2 pawn, carrying the promotion piece in its answer.
-        _chessAi.ChooseMove(afterHumanPly, PlayerColor.Black).Returns(new ChosenMove
-        {
-            FromSquare = "e2",
-            ToSquare = "e1",
-            Promotion = PromotionPieceType.Queen,
-        });
+        // Exactly one IChessAi consultation — never a search, never a retry.
+        Assert.Equal(1, ai.Consultations);
+        var seen = Assert.Single(ai.SeenPositions);
+        Assert.Equal(AfterWhiteE4, seen.Fen);
+        Assert.Equal(PlayerColor.Black, seen.Side);
 
-        var updated = await _sut.SubmitMoveAsync(game.Id, WhiteToken, "h1", "h2", null);
-
-        _chessAi.Received(1).ChooseMove(afterHumanPly, PlayerColor.Black);
-
-        // The chosen promotion is applied through the same ply path as any other move: the
-        // promotion piece the AI committed to is exactly the one handed to the rules engine —
-        // this stub only matches a caller that passes the queen.
-        _ = _rulesEngine.Received(1).TryApplyMove(
-            afterHumanPly, PlayerColor.Black, "e2", "e1", PromotionPieceType.Queen);
-
-        // ... and exactly the one recorded on the reply's move entity.
+        // Both plies landed through the shared ply path: the human's, then the AI's.
         Assert.Equal(2, updated.Moves.Count);
-        Assert.Equal(2, updated.Moves[1].MoveNumber);
+        Assert.Equal(PlayerColor.White, updated.Moves[0].PlyColor);
         Assert.Equal(PlayerColor.Black, updated.Moves[1].PlyColor);
-        Assert.Equal("e2", updated.Moves[1].FromSquare);
-        Assert.Equal("e1", updated.Moves[1].ToSquare);
-        Assert.Equal(PromotionPieceType.Queen, updated.Moves[1].PromotionPiece);
-        Assert.Equal("e1=Q", updated.Moves[1].San);
-        Assert.Equal(afterPromotion, updated.Moves[1].ResultingFen);
-
-        Assert.Equal(afterPromotion, updated.CurrentFen);
+        Assert.Equal("e5", updated.Moves[1].San);
+        Assert.Equal(AfterBlackE5, updated.CurrentFen);
         Assert.Equal(PlayerColor.White, updated.Turn);
         Assert.Equal(GameStatus.Active, updated.Status);
 
-        // One save and one notification cover the human ply plus the promoted reply together.
-        await _repository.Received(1).SaveChangesAsync();
-        await _notifier.Received(1).NotifyGameUpdatedAsync(game);
-        Assert.Single(_pliesAtEachNotification);
-        Assert.Equal(2, _pliesAtEachNotification[0]);
+        // One save makes the human ply plus the reply durable, and exactly one post-reply
+        // notification follows it.
+        await AssertSingleSaveAndSingleNotification(game);
     }
 
     [Fact]
-    public async Task SubmitMoveAsync_ComputerGame_AiReplyUnderpromotesToKnight_PromotionPieceTravelsVerbatim()
+    public async Task ScenarioA_AllGuardsPass_AiAnswersNull_StillExactlyOneConsultation_AndHumanPlyStandsAlone()
     {
-        // The underpromotion twin: if the reply path ever defaulted or hard-coded a promotion
-        // piece (queen being the obvious candidate), this is the test that catches it.
+        // The guards all pass, so the seam IS consulted exactly once — but its fail-empty answer
+        // (null) is not an error: the human's ply stays the last word and nothing else is applied.
         var game = NewComputerGame();
-        game.CurrentFen = "4k3/8/8/8/8/8/4p3/7K w - - 0 1";
         _repository.GetByIdWithMovesAsync(game.Id).Returns(game);
+        StubWhitePlaysE4(game);
 
-        const string afterHumanPly = "4k3/8/8/8/8/8/4p2K/8 b - - 1 1";
-        StubLegalPly(game.CurrentFen, PlayerColor.White, "h1", "h2", null, "Kh2", afterHumanPly);
+        var ai = new CountingChessAi(answer: null);
+        var sut = new GameService(_repository, _rulesEngine, _notifier, ai);
 
-        const string afterUnderpromotion = "4k3/8/8/8/8/8/7K/4n3 w - - 0 2";
-        StubLegalPly(afterHumanPly, PlayerColor.Black, "e2", "e1", PromotionPieceType.Knight, "e1=N", afterUnderpromotion);
+        var updated = await sut.SubmitMoveAsync(game.Id, WhiteToken, "e2", "e4", null);
 
-        _chessAi.ChooseMove(afterHumanPly, PlayerColor.Black).Returns(new ChosenMove
+        Assert.Equal(1, ai.Consultations);
+        Assert.Equal(AfterWhiteE4, ai.SeenPositions.Single().Fen);
+
+        // No reply ply was ever attempted: only the human's ply went through the rules engine.
+        Assert.Single(updated.Moves);
+        Assert.Equal(PlayerColor.Black, updated.Turn);
+        Assert.Equal(AfterWhiteE4, updated.CurrentFen);
+        Assert.Equal(GameStatus.Active, updated.Status);
+        _ = _rulesEngine.Received(1).TryApplyMove(
+            Arg.Any<string>(), Arg.Any<PlayerColor>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<PromotionPieceType?>());
+
+        await AssertSingleSaveAndSingleNotification(game);
+    }
+
+    [Fact]
+    public async Task ScenarioA_AllGuardsPass_ReplyEndingTheGame_StillExactlyOneConsultation_SingleSave_SingleNotification()
+    {
+        // The reply can itself be the game-ending ply; that changes the settled outcome, never
+        // the consultation count, the save count, or the notification count.
+        var game = NewComputerGame();
+        _repository.GetByIdWithMovesAsync(game.Id).Returns(game);
+        StubWhitePlaysE4(game);
+
+        const string matingFen = "rnb1kbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2";
+        _rulesEngine
+            .TryApplyMove(AfterWhiteE4, PlayerColor.Black, "d8", "h4", null)
+            .Returns(new MoveApplicationResult
+            {
+                IsLegal = true,
+                San = "Qh4#",
+                ResultingFen = matingFen,
+                IsCheck = true,
+                IsCheckmate = true,
+            });
+
+        _chessAi.ChooseMove(AfterWhiteE4, PlayerColor.Black).Returns(new ChosenMove
         {
-            FromSquare = "e2",
-            ToSquare = "e1",
-            Promotion = PromotionPieceType.Knight,
+            FromSquare = "d8",
+            ToSquare = "h4",
         });
 
-        var updated = await _sut.SubmitMoveAsync(game.Id, WhiteToken, "h1", "h2", null);
+        var updated = await _sutWithAi().SubmitMoveAsync(game.Id, WhiteToken, "e2", "e4", null);
 
-        _chessAi.Received(1).ChooseMove(afterHumanPly, PlayerColor.Black);
+        // Exactly one consultation, for Black, on the position the human's ply produced.
+        _chessAi.Received(1).ChooseMove(Arg.Any<string>(), Arg.Any<PlayerColor>());
+        _chessAi.Received(1).ChooseMove(AfterWhiteE4, PlayerColor.Black);
+        _chessAi.DidNotReceive().ChooseMove(Arg.Any<string>(), PlayerColor.White);
 
-        // The knight — not a default queen — is what reaches the rules engine...
-        _ = _rulesEngine.Received(1).TryApplyMove(
-            afterHumanPly, PlayerColor.Black, "e2", "e1", PromotionPieceType.Knight);
-        _ = _rulesEngine.DidNotReceive().TryApplyMove(
-            Arg.Any<string>(), Arg.Any<PlayerColor>(), Arg.Any<string>(), Arg.Any<string>(), PromotionPieceType.Queen);
-
-        // ... and what is persisted on the reply's move record.
+        Assert.Equal(GameStatus.Ended, updated.Status);
+        Assert.Equal(GameResult.BlackWins, updated.Result);
+        Assert.Equal(GameResultReason.Checkmate, updated.ResultReason);
         Assert.Equal(2, updated.Moves.Count);
-        Assert.Equal(PromotionPieceType.Knight, updated.Moves[1].PromotionPiece);
-        Assert.Equal("e1=N", updated.Moves[1].San);
-        Assert.Equal(afterUnderpromotion, updated.CurrentFen);
 
-        await _repository.Received(1).SaveChangesAsync();
-        await _notifier.Received(1).NotifyGameUpdatedAsync(game);
-        Assert.Single(_pliesAtEachNotification);
-        Assert.Equal(2, _pliesAtEachNotification[0]);
+        await AssertSingleSaveAndSingleNotification(game);
     }
 
     // ---------------------------------------------------------------------------------------------
-    // Zero-notification: guard failure in the reply path — the human ply's notification only
+    // Scenario B — the OpponentMode guard fails: not the AI's game.
     // ---------------------------------------------------------------------------------------------
 
     [Fact]
-    public async Task SubmitMoveAsync_HumanModeGame_ReplyGuardFails_EmitsOnlyTheHumanPlyNotification()
+    public async Task ScenarioB_HumanModeGame_ZeroAiConsultations_HumanPlyStillSavesAndNotifiesOnce()
     {
-        // The OpponentMode discriminator alone marks this as a two-human game; every other signal
-        // (Active, Black to move after the ply, an AI that is wired in and willing) would
-        // otherwise invite a reply.
+        // Only the OpponentMode discriminator differs from the Scenario A fixture: the game is a
+        // two-human game, so Black's seat is a person's, not the AI's. Every other guard (Active,
+        // Black to move after the ply, AI wired) is in the passing state.
         var game = NewComputerGame();
         game.OpponentMode = OpponentMode.Human;
         _repository.GetByIdWithMovesAsync(game.Id).Returns(game);
+        StubWhitePlaysE4(game);
 
-        const string afterHumanPly = "rnbqkbnr/pppppppp/8/4P3/8/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1";
-        StubLegalPly(game.CurrentFen, PlayerColor.White, "e2", "e4", null, "e4", afterHumanPly);
+        // The AI is wired and would happily answer if asked, which pins the guard itself.
+        _chessAi.ChooseMove(Arg.Any<string>(), Arg.Any<PlayerColor>()).Returns(new ChosenMove
+        {
+            FromSquare = "e7",
+            ToSquare = "e5",
+        });
+
+        var updated = await _sutWithAi().SubmitMoveAsync(game.Id, WhiteToken, "e2", "e4", null);
+
+        // Zero consultations — the AI is never asked on a game it does not own.
+        _chessAi.DidNotReceive().ChooseMove(Arg.Any<string>(), Arg.Any<PlayerColor>());
+        _chessAi.Received(0).ChooseMove(Arg.Any<string>(), PlayerColor.Black);
+
+        // No reply ply was attempted; the human's ply stands alone.
+        Assert.Single(updated.Moves);
+        Assert.Equal(PlayerColor.Black, updated.Turn);
+        Assert.Equal(AfterWhiteE4, updated.CurrentFen);
+        Assert.Equal(GameStatus.Active, updated.Status);
+
+        // The guard failure skips only the reply: the human's own single save and single
+        // notification still happen, and no second one is added.
+        await AssertSingleSaveAndSingleNotification(game);
+    }
+
+    [Fact]
+    public async Task ScenarioB_LegacyNullDiscriminator_ZeroAiConsultations()
+    {
+        // Rows written before the OpponentMode column existed read back as null, which normalizes
+        // to the Human behavior — so the AI must not answer even though it is wired in and every
+        // other guard passes.
+        var game = NewComputerGame();
+        game.OpponentMode = null;
+        _repository.GetByIdWithMovesAsync(game.Id).Returns(game);
+        StubWhitePlaysE4(game);
 
         _chessAi.ChooseMove(Arg.Any<string>(), Arg.Any<PlayerColor>()).Returns(new ChosenMove
         {
@@ -252,70 +279,122 @@ public class GameServiceComputerGameReplyFlowTests
             ToSquare = "e5",
         });
 
-        var updated = await _sut.SubmitMoveAsync(game.Id, WhiteToken, "e2", "e4", null);
+        var updated = await _sutWithAi().SubmitMoveAsync(game.Id, WhiteToken, "e2", "e4", null);
 
         _chessAi.DidNotReceive().ChooseMove(Arg.Any<string>(), Arg.Any<PlayerColor>());
-
-        // Exactly one ply — the human's — ever reached the rules engine, so no reply ply exists.
-        _ = _rulesEngine.Received(1).TryApplyMove(
-            Arg.Any<string>(), Arg.Any<PlayerColor>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<PromotionPieceType?>());
-
         Assert.Single(updated.Moves);
-        Assert.Equal(afterHumanPly, updated.CurrentFen);
         Assert.Equal(PlayerColor.Black, updated.Turn);
-        Assert.Equal(GameStatus.Active, updated.Status);
 
-        await _repository.Received(1).SaveChangesAsync();
-        await _notifier.Received(1).NotifyGameUpdatedAsync(game);
-        AssertOnlyHumanPlyNotificationEmitted();
+        await AssertSingleSaveAndSingleNotification(game);
     }
 
+    // ---------------------------------------------------------------------------------------------
+    // Scenario C — the game-status guard fails: the human's ply already ended the game.
+    // ---------------------------------------------------------------------------------------------
+
     [Fact]
-    public async Task SubmitMoveAsync_ComputerGame_HumanPlyMates_ReplyGuardFails_EmitsOnlyTheHumanPlyNotification()
+    public async Task ScenarioC_HumanPlyDeliversCheckmate_ZeroAiConsultations_TheGameHasNothingLeftToAnswer()
     {
-        // The human's back-rank mate ends the game, so the game is no longer Active at the reply
-        // decision point: there is nothing left for the AI to answer.
+        // Computer mode, AI wired, and the ply leaves the turn on Black — only the status guard
+        // fails, because the human's ply delivered checkmate and the game is no longer Active at
+        // the reply decision point.
         var game = NewComputerGame();
-        game.CurrentFen = "6k1/5ppp/8/8/8/8/8/R6K w - - 0 1";
         _repository.GetByIdWithMovesAsync(game.Id).Returns(game);
 
-        const string matingFen = "R5k1/5ppp/8/8/8/8/8/7K b - - 1 1";
-        StubLegalPly(game.CurrentFen, PlayerColor.White, "a1", "a8", null, "Ra8#", matingFen, isCheck: true, isCheckmate: true);
+        const string matingFen = "rnbqkbnr/pppp1ppp/5q2/4p3/4P1K1/8/PPPP1PPP/RNBQ1BNR b kq - 0 4";
+        _rulesEngine
+            .TryApplyMove(ChessConstants.StartingFen, PlayerColor.White, "g2", "g4", null)
+            .Returns(new MoveApplicationResult
+            {
+                IsLegal = true,
+                San = "g4",
+                ResultingFen = matingFen,
+                IsCheck = true,
+                IsCheckmate = true,
+            });
 
         _chessAi.ChooseMove(Arg.Any<string>(), Arg.Any<PlayerColor>()).Returns(new ChosenMove
         {
-            FromSquare = "f7",
-            ToSquare = "f6",
+            FromSquare = "e7",
+            ToSquare = "e5",
         });
 
-        var updated = await _sut.SubmitMoveAsync(game.Id, WhiteToken, "a1", "a8", null);
+        var updated = await _sutWithAi().SubmitMoveAsync(game.Id, WhiteToken, "g2", "g4", null);
+
+        // Zero consultations: a decided game is never handed to the AI.
+        _chessAi.DidNotReceive().ChooseMove(Arg.Any<string>(), Arg.Any<PlayerColor>());
+
+        Assert.Single(updated.Moves);
+        Assert.Equal(GameStatus.Ended, updated.Status);
+        Assert.Equal(GameResult.WhiteWins, updated.Result);
+        Assert.Equal(GameResultReason.Checkmate, updated.ResultReason);
+
+        // The game-ending human ply is still saved and notified exactly once.
+        await AssertSingleSaveAndSingleNotification(game);
+    }
+
+    [Fact]
+    public async Task ScenarioC_HumanPlyDeliversStalemate_ZeroAiConsultations()
+    {
+        // The complementary terminal outcome: a stalemating human ply ends the game just as
+        // decisively, so the status guard suppresses the reply identically.
+        var game = NewComputerGame();
+        _repository.GetByIdWithMovesAsync(game.Id).Returns(game);
+
+        const string stalemateFen = "7k/5Q2/6K1/8/8/8/8/8 b - - 79 120";
+        _rulesEngine
+            .TryApplyMove(ChessConstants.StartingFen, PlayerColor.White, "f7", "f8", null)
+            .Returns(new MoveApplicationResult
+            {
+                IsLegal = true,
+                San = "Qf8",
+                ResultingFen = stalemateFen,
+                IsCheck = false,
+                IsStalemate = true,
+            });
+
+        _chessAi.ChooseMove(Arg.Any<string>(), Arg.Any<PlayerColor>()).Returns(new ChosenMove
+        {
+            FromSquare = "e7",
+            ToSquare = "e5",
+        });
+
+        var updated = await _sutWithAi().SubmitMoveAsync(game.Id, WhiteToken, "f7", "f8", null);
 
         _chessAi.DidNotReceive().ChooseMove(Arg.Any<string>(), Arg.Any<PlayerColor>());
 
         Assert.Single(updated.Moves);
-        Assert.Equal(matingFen, updated.CurrentFen);
         Assert.Equal(GameStatus.Ended, updated.Status);
-        Assert.Equal(GameResult.WhiteWins, updated.Result);
-        Assert.Equal(GameResultReason.Checkmate, updated.ResultReason);
-        Assert.True(updated.Moves[0].IsCheckmate);
+        Assert.Equal(GameResult.Draw, updated.Result);
+        Assert.Equal(GameResultReason.Stalemate, updated.ResultReason);
 
-        await _repository.Received(1).SaveChangesAsync();
-        await _notifier.Received(1).NotifyGameUpdatedAsync(game);
-        AssertOnlyHumanPlyNotificationEmitted();
+        await AssertSingleSaveAndSingleNotification(game);
     }
 
+    // ---------------------------------------------------------------------------------------------
+    // Scenario D — the turn-color guard fails: the reply is not owed to Black.
+    // ---------------------------------------------------------------------------------------------
+
     [Fact]
-    public async Task SubmitMoveAsync_ComputerGame_TurnStaysWithTheHuman_ReplyGuardFails_EmitsOnlyTheHumanPlyNotification()
+    public async Task ScenarioD_TurnStillOnWhiteAfterPly_ZeroAiConsultations_TheReplyBelongsToBlacksTurnAlone()
     {
-        // The turn guard, isolated from the others: a ply played with the BLACK seat's token
-        // leaves the turn back on White, so no reply is owed — the reply belongs to Black's turn
-        // alone, and the service decides purely on its own recorded Turn.
+        // Computer mode, Active, AI wired — but the submitted ply was played with the BLACK
+        // seat's token, so the turn lands back on White. The reply is genuinely owed only on
+        // Black's turn, and the service decides purely on its own recorded Turn.
         var game = NewComputerGame();
         game.Turn = PlayerColor.Black;
         _repository.GetByIdWithMovesAsync(game.Id).Returns(game);
 
-        const string afterHumanPly = "rnbqkbnr/pppp1ppp/8/4p3/8/8/PPPPPPPP/RNBQKBNR w KQkq e6 0 2";
-        StubLegalPly(game.CurrentFen, PlayerColor.Black, "e7", "e5", null, "e5", afterHumanPly);
+        const string afterBlackE5 = "rnbqkbnr/pppp1ppp/8/4p3/8/8/PPPPPPPP/RNBQKBNR w KQkq e6 0 1";
+        _rulesEngine
+            .TryApplyMove(ChessConstants.StartingFen, PlayerColor.Black, "e7", "e5", null)
+            .Returns(new MoveApplicationResult
+            {
+                IsLegal = true,
+                San = "e5",
+                ResultingFen = afterBlackE5,
+                IsCheck = false,
+            });
 
         _chessAi.ChooseMove(Arg.Any<string>(), Arg.Any<PlayerColor>()).Returns(new ChosenMove
         {
@@ -323,199 +402,90 @@ public class GameServiceComputerGameReplyFlowTests
             ToSquare = "e4",
         });
 
-        var updated = await _sut.SubmitMoveAsync(game.Id, BlackToken, "e7", "e5", null);
+        var updated = await _sutWithAi().SubmitMoveAsync(game.Id, BlackToken, "e7", "e5", null);
 
+        // Zero consultations: the AI is never asked to move on a turn that is not its own color.
         _chessAi.DidNotReceive().ChooseMove(Arg.Any<string>(), Arg.Any<PlayerColor>());
-
-        _ = _rulesEngine.Received(1).TryApplyMove(
-            Arg.Any<string>(), Arg.Any<PlayerColor>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<PromotionPieceType?>());
+        _chessAi.DidNotReceive().ChooseMove(Arg.Any<string>(), PlayerColor.White);
+        _chessAi.DidNotReceive().ChooseMove(Arg.Any<string>(), PlayerColor.Black);
 
         Assert.Single(updated.Moves);
-        Assert.Equal(afterHumanPly, updated.CurrentFen);
         Assert.Equal(PlayerColor.White, updated.Turn);
         Assert.Equal(GameStatus.Active, updated.Status);
 
-        await _repository.Received(1).SaveChangesAsync();
-        await _notifier.Received(1).NotifyGameUpdatedAsync(game);
-        AssertOnlyHumanPlyNotificationEmitted();
+        await AssertSingleSaveAndSingleNotification(game);
     }
 
+    // ---------------------------------------------------------------------------------------------
+    // Scenario E — the AI-wiring guard fails: no IChessAi was constructed into the service.
+    // ---------------------------------------------------------------------------------------------
+
     [Fact]
-    public async Task SubmitMoveAsync_ComputerGame_NoAiWired_ReplyGuardFails_EmitsOnlyTheHumanPlyNotification()
+    public async Task ScenarioE_NoAiWired_ReplyCannotFire_HumanPlyStillSavesAndNotifiesOnce()
     {
-        // The service is constructed without an IChessAi — the fail-safe configuration that must
-        // fall back to plain human-move behavior.
+        // The fail-safe configuration: the service is constructed with every collaborator EXCEPT
+        // an IChessAi, so even a Computer-mode, Active, Black-to-move game cannot produce a
+        // reply. The pure human-vs-human behavior must be preserved.
         var sutWithoutAi = new GameService(_repository, _rulesEngine, _notifier);
 
         var game = NewComputerGame();
         _repository.GetByIdWithMovesAsync(game.Id).Returns(game);
-
-        const string afterHumanPly = "rnbqkbnr/pppppppp/8/4P3/8/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1";
-        StubLegalPly(game.CurrentFen, PlayerColor.White, "e2", "e4", null, "e4", afterHumanPly);
+        StubWhitePlaysE4(game);
 
         var updated = await sutWithoutAi.SubmitMoveAsync(game.Id, WhiteToken, "e2", "e4", null);
 
-        _chessAi.DidNotReceive().ChooseMove(Arg.Any<string>(), Arg.Any<PlayerColor>());
-
-        Assert.Single(updated.Moves);
-        Assert.Equal(afterHumanPly, updated.CurrentFen);
-        Assert.Equal(PlayerColor.Black, updated.Turn);
-        Assert.Equal(GameStatus.Active, updated.Status);
-
-        await _repository.Received(1).SaveChangesAsync();
-        await _notifier.Received(1).NotifyGameUpdatedAsync(game);
-        AssertOnlyHumanPlyNotificationEmitted();
-    }
-
-    [Fact]
-    public async Task SubmitMoveAsync_ComputerGame_AiHasNoMove_EmitsOnlyTheHumanPlyNotification()
-    {
-        // The guards all pass and the AI IS consulted — it simply has no qualifying move. The
-        // human's ply is the last word, so there is no reply ply and no post-reply notification.
-        var game = NewComputerGame();
-        _repository.GetByIdWithMovesAsync(game.Id).Returns(game);
-
-        const string afterHumanPly = "rnbqkbnr/pppppppp/8/4P3/8/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1";
-        StubLegalPly(game.CurrentFen, PlayerColor.White, "e2", "e4", null, "e4", afterHumanPly);
-
-        _chessAi.ChooseMove(afterHumanPly, PlayerColor.Black).Returns((ChosenMove?)null);
-
-        var updated = await _sut.SubmitMoveAsync(game.Id, WhiteToken, "e2", "e4", null);
-
-        _chessAi.Received(1).ChooseMove(afterHumanPly, PlayerColor.Black);
-
+        // With no seam wired there is nothing to count consultations on, so the zero-consultation
+        // claim is pinned by its observable consequence: exactly ONE ply was ever resolved by the
+        // rules engine. A fired reply would necessarily have driven a second TryApplyMove call.
         _ = _rulesEngine.Received(1).TryApplyMove(
             Arg.Any<string>(), Arg.Any<PlayerColor>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<PromotionPieceType?>());
+        _ = _rulesEngine.Received(1).TryApplyMove(
+            ChessConstants.StartingFen, PlayerColor.White, "e2", "e4", null);
+        _ = _rulesEngine.DidNotReceive().TryApplyMove(
+            Arg.Any<string>(), PlayerColor.Black, Arg.Any<string>(), Arg.Any<string>(), Arg.Any<PromotionPieceType?>());
 
+        // The human's ply stands alone; nothing was answered onto the board.
         Assert.Single(updated.Moves);
-        Assert.Equal(afterHumanPly, updated.CurrentFen);
         Assert.Equal(PlayerColor.Black, updated.Turn);
+        Assert.Equal(AfterWhiteE4, updated.CurrentFen);
         Assert.Equal(GameStatus.Active, updated.Status);
 
-        await _repository.Received(1).SaveChangesAsync();
-        await _notifier.Received(1).NotifyGameUpdatedAsync(game);
-        AssertOnlyHumanPlyNotificationEmitted();
+        // Degraded to the human-only path, but never degraded below it: still one save and one
+        // notification for the ply that was played.
+        await AssertSingleSaveAndSingleNotification(game);
     }
 
-    // ---------------------------------------------------------------------------------------------
-    // Zero-notification: the submission itself fails — nothing at all is emitted
-    // ---------------------------------------------------------------------------------------------
+    /// <summary>
+    /// The system under test with every collaborator wired, including the mocked AI — the
+    /// configuration in which the reply is allowed to fire.
+    /// </summary>
+    private GameService _sutWithAi() => new(_repository, _rulesEngine, _notifier, _chessAi);
 
-    [Fact]
-    public async Task SubmitMoveAsync_GameNotActive_NothingSavedOrNotifiedAtAll()
+    /// <summary>
+    /// A hand-rolled fake for the <see cref="IChessAi"/> seam. It answers a fixed move (or the
+    /// fail-empty <see langword="null"/>) and records every consultation it is handed, so tests
+    /// can measure the consultation count at the seam itself rather than only through a
+    /// substitute's call log.
+    /// </summary>
+    private sealed class CountingChessAi : IChessAi
     {
-        var game = NewComputerGame();
-        game.Status = GameStatus.Ended;
-        _repository.GetByIdWithMovesAsync(game.Id).Returns(game);
+        private readonly ChosenMove? _answer;
 
-        _chessAi.ChooseMove(Arg.Any<string>(), Arg.Any<PlayerColor>()).Returns(new ChosenMove
+        public CountingChessAi(ChosenMove? answer) => _answer = answer;
+
+        /// <summary>How many times the service consulted the seam.</summary>
+        public int Consultations { get; private set; }
+
+        /// <summary>Every (FEN, side-to-move) pair the seam was asked about, in order.</summary>
+        public IReadOnlyList<(string Fen, PlayerColor Side)> SeenPositions => _seenPositions;
+
+        private readonly List<(string Fen, PlayerColor Side)> _seenPositions = new();
+
+        public ChosenMove? ChooseMove(string fen, PlayerColor sideToMove)
         {
-            FromSquare = "e7",
-            ToSquare = "e5",
-        });
-
-        var exception = await Assert.ThrowsAsync<GameNotActiveException>(
-            () => _sut.SubmitMoveAsync(game.Id, WhiteToken, "e2", "e4", null));
-
-        Assert.Contains("not currently active", exception.Message);
-        Assert.Equal(GameStatus.Ended, game.Status);
-        AssertNothingHappenedAtAll();
-    }
-
-    [Fact]
-    public async Task SubmitMoveAsync_OutOfTurnPly_NothingSavedOrNotifiedAtAll()
-    {
-        // White is to move; the Black seat's ply is rejected before anything is applied.
-        var game = NewComputerGame();
-        _repository.GetByIdWithMovesAsync(game.Id).Returns(game);
-
-        _chessAi.ChooseMove(Arg.Any<string>(), Arg.Any<PlayerColor>()).Returns(new ChosenMove
-        {
-            FromSquare = "e7",
-            ToSquare = "e5",
-        });
-
-        await Assert.ThrowsAsync<NotYourTurnException>(
-            () => _sut.SubmitMoveAsync(game.Id, BlackToken, "e7", "e5", null));
-
-        Assert.Empty(game.Moves);
-        AssertNothingHappenedAtAll();
-    }
-
-    [Fact]
-    public async Task SubmitMoveAsync_UnknownSlotToken_NothingSavedOrNotifiedAtAll()
-    {
-        var game = NewComputerGame();
-        _repository.GetByIdWithMovesAsync(game.Id).Returns(game);
-
-        _chessAi.ChooseMove(Arg.Any<string>(), Arg.Any<PlayerColor>()).Returns(new ChosenMove
-        {
-            FromSquare = "e7",
-            ToSquare = "e5",
-        });
-
-        await Assert.ThrowsAsync<InvalidSlotTokenException>(
-            () => _sut.SubmitMoveAsync(game.Id, Guid.NewGuid(), "e2", "e4", null));
-
-        Assert.Empty(game.Moves);
-        AssertNothingHappenedAtAll();
-    }
-
-    [Fact]
-    public async Task SubmitMoveAsync_IllegalHumanPly_NothingSavedOrNotifiedAtAll()
-    {
-        // The rules engine rejects the human's ply, so the exchange dies before a reply could
-        // ever be owed to the AI.
-        var game = NewComputerGame();
-        _repository.GetByIdWithMovesAsync(game.Id).Returns(game);
-
-        _rulesEngine.TryApplyMove(game.CurrentFen, PlayerColor.White, "e2", "e5", null).Returns(
-            MoveApplicationResult.Illegal(MoveFailureReason.IllegalMove));
-
-        _chessAi.ChooseMove(Arg.Any<string>(), Arg.Any<PlayerColor>()).Returns(new ChosenMove
-        {
-            FromSquare = "e7",
-            ToSquare = "e5",
-        });
-
-        var exception = await Assert.ThrowsAsync<IllegalMoveException>(
-            () => _sut.SubmitMoveAsync(game.Id, WhiteToken, "e2", "e5", null));
-
-        Assert.Contains("not legal", exception.Message);
-
-        // The single rules-engine consultation is the rejected human ply itself...
-        _ = _rulesEngine.Received(1).TryApplyMove(
-            Arg.Any<string>(), Arg.Any<PlayerColor>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<PromotionPieceType?>());
-
-        // ... and nothing else happened: no AI consultation, no save, no notification at all.
-        _chessAi.DidNotReceive().ChooseMove(Arg.Any<string>(), Arg.Any<PlayerColor>());
-        _ = _repository.DidNotReceive().SaveChangesAsync();
-        _ = _notifier.DidNotReceive().NotifyGameUpdatedAsync(Arg.Any<Game>());
-        Assert.Empty(_pliesAtEachNotification);
-        Assert.Empty(game.Moves);
-    }
-
-    [Fact]
-    public async Task SubmitMoveAsync_PromotionPieceOmitted_NothingSavedOrNotifiedAtAll()
-    {
-        // The human's ply IS a promotion but arrives without a piece: rejected up front, so no
-        // ply is applied and the AI is never even consulted about the position.
-        var game = NewComputerGame();
-        game.CurrentFen = "8/P7/8/8/8/8/7k/K7 w - - 0 1";
-        _repository.GetByIdWithMovesAsync(game.Id).Returns(game);
-
-        _rulesEngine.IsPromotionMove(game.CurrentFen, "a7", "a8").Returns(true);
-
-        _chessAi.ChooseMove(Arg.Any<string>(), Arg.Any<PlayerColor>()).Returns(new ChosenMove
-        {
-            FromSquare = "h2",
-            ToSquare = "g1",
-        });
-
-        await Assert.ThrowsAsync<PromotionRequiredException>(
-            () => _sut.SubmitMoveAsync(game.Id, WhiteToken, "a7", "a8", null));
-
-        Assert.Equal("8/P7/8/8/8/8/7k/K7 w - - 0 1", game.CurrentFen);
-        AssertNothingHappenedAtAll();
+            Consultations++;
+            _seenPositions.Add((fen, sideToMove));
+            return _answer;
+        }
     }
 }

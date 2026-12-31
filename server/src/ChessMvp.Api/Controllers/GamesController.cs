@@ -3,6 +3,7 @@ using ChessMvp.Domain.Entities;
 using ChessMvp.Domain.Exceptions;
 using ChessMvp.Domain.Services;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.ModelBinding;
 
 namespace ChessMvp.Api.Controllers;
 
@@ -19,10 +20,25 @@ public class GamesController : ControllerBase
         _gameService = gameService;
     }
 
+    // Audit note (opponentType mapping): every action below that returns a game state —
+    // CreateGame, JoinGame, GetGame and SubmitMove — builds it exclusively via
+    // GameStateResponse.FromGame, which populates the "opponentType" wire field from the
+    // game's stored opponent-mode discriminator (Game.OpponentMode), never from any request
+    // value. The only request-side input is CreateGameRequest.Opponent (wire name
+    // "opponent"), which is bound to the domain enum, persisted by the service, and read
+    // back from that stored state; a client-supplied "opponentType" body property is not
+    // bound by any DTO and is therefore ignored.
+
     [HttpPost]
-    public async Task<ActionResult<CreateGameResponse>> CreateGame()
+    public async Task<ActionResult<CreateGameResponse>> CreateGame(
+        [FromBody(EmptyBodyBehavior = EmptyBodyBehavior.Allow)] CreateGameRequest? request)
     {
-        var game = await _gameService.CreateGameAsync();
+        // The opponent choice arrives under the wire name "opponent", is validated by binding
+        // to the OpponentMode enum, and is stored on the game by the service. The response's
+        // "opponentType" is derived from that stored discriminator (GameStateResponse.FromGame),
+        // so nothing the client sent is ever echoed verbatim — and a body containing only an
+        // "opponentType" property binds no member here, falling back to the Human default.
+        var game = await _gameService.CreateGameAsync(request?.Opponent ?? OpponentMode.Human);
 
         // The client owns its own origin, so we hand back a relative path rather than guessing
         // the client's scheme/host from this API request.

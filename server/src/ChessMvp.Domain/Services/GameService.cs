@@ -9,12 +9,18 @@ public sealed class GameService : IGameService
     private readonly IGameRepository _repository;
     private readonly IChessRulesEngine _rulesEngine;
     private readonly IGameNotifier? _notifier;
+    private readonly IChessAi? _chessAi;
 
-    public GameService(IGameRepository repository, IChessRulesEngine rulesEngine, IGameNotifier? notifier = null)
+    public GameService(
+        IGameRepository repository,
+        IChessRulesEngine rulesEngine,
+        IGameNotifier? notifier = null,
+        IChessAi? chessAi = null)
     {
         _repository = repository;
         _rulesEngine = rulesEngine;
         _notifier = notifier;
+        _chessAi = chessAi;
     }
 
     public async Task<Game> CreateGameAsync(OpponentMode opponentMode = OpponentMode.Human)
@@ -115,6 +121,14 @@ public sealed class GameService : IGameService
 
         ApplyMove(game, resolvedColor, fromSquare, toSquare, promotion);
 
+        // The computer opponent answers synchronously and in-service, inside the same request as
+        // the human's ply: the reply is chosen and applied here, BEFORE the single save below, so
+        // exactly one SaveChangesAsync makes both moves durable and exactly one post-reply
+        // notification reflects the completed exchange rather than two half-updates. Every guard
+        // lives in ApplyComputerReply, so a human-mode game — or any state the AI must not answer
+        // — falls straight through to the untouched save-and-notify path below.
+        ApplyComputerReply(game);
+
         await _repository.SaveChangesAsync();
 
         if (_notifier is not null)
@@ -131,6 +145,74 @@ public sealed class GameService : IGameService
         _ = await _repository.GetByIdAsync(gameId) ?? throw new GameNotFoundException(gameId);
 
         return await _repository.GetMovesAsync(gameId);
+    }
+
+    /// <summary>
+    /// Plays the computer opponent's reply on Black, synchronously and in-service, immediately
+    /// after the human's ply has been applied but before the caller persists anything.
+    /// <para>
+    /// The reply is conditional on ALL of the following holding in the position the human's ply
+    /// just produced; if any single one fails, nothing happens — the AI is never consulted, no
+    /// extra ply is applied, and the caller saves/notifies exactly as it would for a human-only
+    /// move:
+    /// </para>
+    /// <list type="number">
+    /// <item>the game is a <see cref="OpponentMode.Computer"/> game, i.e. Black is the server-side
+    /// AI's seat and not a second human's;</item>
+    /// <item>the game is still <see cref="GameStatus.Active"/> — a human ply that delivered
+    /// checkmate, stalemate, or the fifty-move draw has already ended the game, and there is
+    /// nothing left to answer;</item>
+    /// <item>it is now Black's turn, i.e. the human just played White's ply, so the reply is
+    /// genuinely owed to the AI's own color rather than to the human again;</item>
+    /// <item>an <see cref="IChessAi"/> is wired in. A caller that constructs the service without
+    /// one keeps the pure human-vs-human behavior.</item>
+    /// </list>
+    /// <para>
+    /// When the guards pass, <see cref="IChessAi.ChooseMove"/> is consulted EXACTLY ONCE for the
+    /// position the human's ply produced, and a non-null choice is applied through the same
+    /// <see cref="ApplyMove"/> path as any other ply — one shared code path for validation, move
+    /// recording, and outcome settlement. A <see langword="null"/> choice is the seam's fail-empty
+    /// answer ("no qualifying move"); it is not an error, so it simply leaves the human's ply as
+    /// the last word and returns without applying anything.
+    /// </para>
+    /// <para>
+    /// This method only mutates in-memory state; persistence and notification stay with the
+    /// caller, which is what keeps the human ply plus reply on a single
+    /// <see cref="IGameRepository.SaveChangesAsync"/> and a single post-reply notification.
+    /// </para>
+    /// </summary>
+    private void ApplyComputerReply(Game game)
+    {
+        if (game.OpponentMode != OpponentMode.Computer)
+        {
+            return;
+        }
+
+        if (game.Status != GameStatus.Active)
+        {
+            return;
+        }
+
+        if (game.Turn != PlayerColor.Black)
+        {
+            return;
+        }
+
+        if (_chessAi is null)
+        {
+            return;
+        }
+
+        // Exactly one consultation: the AI sees the position the human's ply produced and answers
+        // for its own color (Black), which the guards have just established is the side to move.
+        var chosen = _chessAi.ChooseMove(game.CurrentFen, PlayerColor.Black);
+
+        if (chosen is null)
+        {
+            return;
+        }
+
+        ApplyMove(game, PlayerColor.Black, chosen.FromSquare, chosen.ToSquare, chosen.Promotion);
     }
 
     /// <summary>

@@ -113,6 +113,41 @@ public sealed class GameService : IGameService
             throw new PromotionRequiredException();
         }
 
+        ApplyMove(game, resolvedColor, fromSquare, toSquare, promotion);
+
+        await _repository.SaveChangesAsync();
+
+        if (_notifier is not null)
+        {
+            await _notifier.NotifyGameUpdatedAsync(game);
+        }
+
+        return game;
+    }
+
+    public async Task<IReadOnlyList<Move>> GetMoveHistoryAsync(Guid gameId)
+    {
+        // Confirm the game exists so callers get a 404-mappable exception instead of an empty list.
+        _ = await _repository.GetByIdAsync(gameId) ?? throw new GameNotFoundException(gameId);
+
+        return await _repository.GetMovesAsync(gameId);
+    }
+
+    /// <summary>
+    /// Applies a single ply to the in-memory game state: asks the rules engine to validate and
+    /// resolve the move, advances the board/turn/halfmove clock, records the move entity, and
+    /// settles the game-ending outcome (checkmate, stalemate, fifty-move draw). This is purely a
+    /// state mutation — persistence (<see cref="IGameRepository.SaveChangesAsync"/>) and any
+    /// notification remain the caller's responsibility, so the ply is not durable until the caller
+    /// saves.
+    /// </summary>
+    private void ApplyMove(
+        Game game,
+        PlayerColor resolvedColor,
+        string fromSquare,
+        string toSquare,
+        PromotionPieceType? promotion)
+    {
         var result = _rulesEngine.TryApplyMove(game.CurrentFen, resolvedColor, fromSquare, toSquare, promotion);
 
         if (!result.IsLegal)
@@ -161,23 +196,6 @@ public sealed class GameService : IGameService
             game.Result = GameResult.Draw;
             game.ResultReason = GameResultReason.FiftyMoveRule;
         }
-
-        await _repository.SaveChangesAsync();
-
-        if (_notifier is not null)
-        {
-            await _notifier.NotifyGameUpdatedAsync(game);
-        }
-
-        return game;
-    }
-
-    public async Task<IReadOnlyList<Move>> GetMoveHistoryAsync(Guid gameId)
-    {
-        // Confirm the game exists so callers get a 404-mappable exception instead of an empty list.
-        _ = await _repository.GetByIdAsync(gameId) ?? throw new GameNotFoundException(gameId);
-
-        return await _repository.GetMovesAsync(gameId);
     }
 
     private static PlayerColor ResolveSlotToken(Game game, Guid slotToken)
